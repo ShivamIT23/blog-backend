@@ -12,7 +12,7 @@ import sys
 import urllib.error
 import urllib.request
 
-API_URL = os.getenv("SOULSCRIPT_API_URL", "https://python.acsend.tech").rstrip("/")
+API_URL = os.getenv("SOULSCRIPT_API_URL", "https://blog-api.shivam-gupta.in").rstrip("/")
 API_KEY = os.getenv("SOULSCRIPT_API_KEY", "").strip()
 
 

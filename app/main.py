@@ -10,9 +10,10 @@ from app.utils import ECOSYSTEM_SEO_ONLY_LINKS, ECOSYSTEM_UI_LINKS
 
 load_dotenv()
 
-SITE_URL = os.getenv("SITE_URL", "https://soulscript-blog.com").rstrip("/")
+SITE_URL = os.getenv("SITE_URL", "https://soulscript.shivam-gupta.in").rstrip("/")
 DEFAULT_ORIGINS = [
     "http://localhost:4200",
+    "https://soulscript.shivam-gupta.in",
     "https://soulscript-blog.com",
     "https://opnixlabs.com",
     "https://opnixlabs.in",

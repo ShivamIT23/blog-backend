@@ -70,3 +70,17 @@ def test_protected_endpoints_require_auth():
     assert client.get("/users/me").status_code == 401
     assert client.get("/users/me/analytics").status_code == 401
     assert client.post("/posts/agent/publish", json={"title": "x", "category": "General", "content": "y"}).status_code == 401
+
+
+def test_build_mongo_uri_azure_documentdb(monkeypatch):
+    from app.database import build_mongo_uri
+
+    monkeypatch.setenv("MONGO_CLUSTER_NAME", "docdb-cluster-20261228-1150")
+    monkeypatch.setenv("MONGO_USER", "adminuser")
+    monkeypatch.setenv("MONGO_PASSWORD", "p@ss:word/1")
+    monkeypatch.delenv("MONGO_HOST", raising=False)
+
+    uri = build_mongo_uri()
+    assert uri.startswith("mongodb+srv://adminuser:p%40ss%3Aword%2F1@docdb-cluster-20261228-1150.mongocluster.cosmos.azure.com/")
+    assert "authMechanism=SCRAM-SHA-256" in uri
+    assert "tls=true" in uri
