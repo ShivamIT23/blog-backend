@@ -1,22 +1,86 @@
+import html
+import math
+import re
+from urllib.parse import urlparse
 from passlib.context import CryptContext
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-def hash_password(password: str):
+DEFAULT_AVATAR_URL = (
+    "https://res.cloudinary.com/dlovcfdar/image/upload/w_100/v1752399063/p3img_r9qqsr.jpg"
+)
+
+# Public links shown in the UI ecosystem bar/footer
+ECOSYSTEM_UI_LINKS = [
+    {"name": "OpnixLabs", "url": "https://opnixlabs.com", "label": "opnixlabs.com"},
+    {"name": "OpnixLabs India", "url": "https://opnixlabs.in", "label": "opnixlabs.in"},
+    {"name": "NoAppMusic", "url": "https://noappmusic.online", "label": "noappmusic.online"},
+    {"name": "Analyzer", "url": "https://analyzer.shivam-gupta.in", "label": "analyzer.shivam-gupta.in"},
+]
+
+# Non-UI SEO-only links (sitemap & structured data sameAs only)
+ECOSYSTEM_SEO_ONLY_LINKS = [
+    "https://live-conferrence.shivam-gupta.in",
+    "https://truehook.opnixlabs.com",
+]
+
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,29}$")
+TAG_RE = re.compile(r"<[^>]+>")
+NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def hash_password(password: str) -> str:
     return pwd_context.hash(password)
 
-def verify_password(plain:str, hashed:str):
-    return pwd_context.verify(plain,hashed)
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
+
+
+def strip_html(value: str) -> str:
+    if not value:
+        return ""
+    text = TAG_RE.sub(" ", value)
+    return html.unescape(text).strip()
+
 
 def replace_nbsp_in_post(post: dict) -> dict:
-    """
-    Replace all occurrences of '&nbsp;' with a space in the 'title' and 'content' fields of a post dict.
-    Returns the modified dict.
-    """
-    if 'title' in post and isinstance(post['title'], str):
-        post['title'] = post['title'].replace('&nbsp;', ' ')
-    if 'content' in post and isinstance(post['content'], str):
-        post['content'] = post['content'].replace('&nbsp;', ' ')
+    """Replace all occurrences of '&nbsp;' with a space in title and content."""
+    if "title" in post and isinstance(post["title"], str):
+        post["title"] = post["title"].replace("&nbsp;", " ")
+    if "content" in post and isinstance(post["content"], str):
+        post["content"] = post["content"].replace("&nbsp;", " ")
     return post
 
-   
+
+def calculate_read_time(html_content: str) -> str:
+    words = len(strip_html(html_content).split())
+    minutes = max(1, math.ceil(words / 200))
+    return f"{minutes} min read"
+
+
+def sanitize_url(url: str | None) -> str | None:
+    """Allow only http/https URLs to block javascript: and data: XSS vectors."""
+    if not url:
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return cleaned
+
+
+def normalize_username(raw: str) -> str:
+    return raw.strip().lower().lstrip("@")
+
+
+def is_valid_username(username: str) -> bool:
+    return bool(USERNAME_RE.match(username))
+
+
+def slugify(text: str) -> str:
+    plain = strip_html(text).lower()
+    slug = NON_SLUG_RE.sub("-", plain).strip("-")
+    return slug[:70] or "post"

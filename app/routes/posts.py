@@ -1,11 +1,25 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Query
-from app.database import db
-from app.schemas import PostCreate, PostOut, Post, PostWithUser
-from app.dependencies import get_current_user
+from datetime import datetime, timezone
+import re
+from typing import Any, Dict, List, Optional
 from bson import ObjectId
-from typing import List, Dict, Any
-from datetime import datetime
-from app.utils import replace_nbsp_in_post
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pymongo import ReturnDocument
+from app.database import db
+from app.dependencies import get_current_user
+from app.schemas import (
+    PostCreate,
+    PostTrackIn,
+    PostWithAnalytics,
+    PostWithUser,
+)
+from app.utils import (
+    DEFAULT_AVATAR_URL,
+    calculate_read_time,
+    normalize_username,
+    replace_nbsp_in_post,
+    sanitize_url,
+    slugify,
+)
 
 router = APIRouter(prefix="/posts", tags=["Posts"])
 
@@ -77,249 +91,337 @@ categoryDefault = [
     },
 ]
 
+CATEGORY_MAP = {item["name"]: item for item in categoryDefault}
 
-async def get_user_info(user_id: str) -> Dict[str, Any]:
-    """Helper function to get user information by user_id"""
-    user = await db.users.find_one({"_id": ObjectId(user_id)})
-    if user:
-        return {
+
+def _today_key() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+async def _reserve_daily_slot(user: dict) -> str:
+    """
+    Atomically reserve 1 daily publishing slot for the user.
+    Individuals get 1/day; approved organizations get 3/day.
+    """
+    user_id = str(user["_id"])
+    day = _today_key()
+    daily_limit = int(user.get("dailyLimit", 1))
+
+    existing = await db.daily_quotas.find_one({"user_id": user_id, "day": day})
+    if not existing:
+        await db.daily_quotas.update_one(
+            {"user_id": user_id, "day": day},
+            {"$setOnInsert": {"count": 0}},
+            upsert=True,
+        )
+
+    updated = await db.daily_quotas.find_one_and_update(
+        {"user_id": user_id, "day": day, "count": {"$lt": daily_limit}},
+        {"$inc": {"count": 1}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Daily post limit reached ({daily_limit} blog(s) per day). Organizations can apply for 3 blogs/day in their profile.",
+        )
+    return day
+
+
+async def _release_daily_slot(user_id: str, day: str) -> None:
+    await db.daily_quotas.update_one(
+        {"user_id": user_id, "day": day, "count": {"$gt": 0}},
+        {"$inc": {"count": -1}},
+    )
+
+
+async def _batch_user_map(owner_ids: list[str]) -> Dict[str, Dict[str, Any]]:
+    valid_ids = [ObjectId(oid) for oid in set(owner_ids) if ObjectId.is_valid(oid)]
+    user_map: Dict[str, Dict[str, Any]] = {}
+    if not valid_ids:
+        return user_map
+    async for user in db.users.find({"_id": {"$in": valid_ids}}):
+        user_map[str(user["_id"])] = {
             "name": user.get("name", "Unknown User"),
-            "photo": user.get(
-                "photo",
-                "https://res.cloudinary.com/dlovcfdar/image/upload/w_100/v1752399063/p3img_r9qqsr.jpg",
-            ),
+            "username": user.get("username", ""),
+            "photo": user.get("photo", DEFAULT_AVATAR_URL),
+            "websiteUrl": user.get("websiteUrl"),
+            "accountType": user.get("accountType", "individual"),
         }
-    return {
-        "name": "Unknown User",
-        "photo": "https://res.cloudinary.com/dlovcfdar/image/upload/w_100/v1752399063/p3img_r9qqsr.jpg",
+    return user_map
+
+
+def _format_public_post(post: dict, owner: Dict[str, Any]) -> PostWithUser:
+    return PostWithUser(
+        id=str(post["_id"]),
+        slug=post.get("slug"),
+        title=post["title"],
+        content=post["content"],
+        date=post["date"],
+        category=post["category"],
+        mainImage=post.get("mainImage"),
+        owner_id=post["owner_id"],
+        owner_name=owner.get("name", "Unknown User"),
+        owner_username=owner.get("username", ""),
+        owner_photo=owner.get("photo", DEFAULT_AVATAR_URL),
+        owner_website=owner.get("websiteUrl"),
+        owner_account_type=owner.get("accountType", "individual"),
+        readTime=post.get("readTime", "1 min read"),
+        summary=post.get("summary", ""),
+        externalUrl=post.get("externalUrl"),
+        canonicalUrl=post.get("canonicalUrl"),
+        tags=post.get("tags", []),
+        likes=int(post.get("likes", 0)),
+        whoLiked=post.get("whoLiked", []),
+    )
+
+
+async def _create_post_internal(post: PostCreate, current_user: dict) -> PostWithUser:
+    user_id = str(current_user["_id"])
+    day = await _reserve_daily_slot(current_user)
+
+    try:
+        post_dict = post.model_dump()
+        post_dict = replace_nbsp_in_post(post_dict)
+        post_dict["owner_id"] = user_id
+        post_dict["likes"] = 0
+        post_dict["whoLiked"] = []
+        post_dict["views"] = 0
+        post_dict["clicks"] = 0
+        post_dict["redirects"] = 0
+        post_dict["readTime"] = calculate_read_time(post_dict.get("content", ""))
+        post_dict["date"] = datetime.now(timezone.utc)
+        post_dict["externalUrl"] = sanitize_url(post_dict.get("externalUrl"))
+        post_dict["canonicalUrl"] = sanitize_url(post_dict.get("canonicalUrl"))
+        post_dict["mainImage"] = sanitize_url(post_dict.get("mainImage"))
+        post_dict["tags"] = [t.strip().lower()[:30] for t in (post_dict.get("tags") or []) if t.strip()][:8]
+
+        cat_default = CATEGORY_MAP.get(post_dict["category"], CATEGORY_MAP["General"])
+        if not post_dict.get("mainImage"):
+            post_dict["mainImage"] = cat_default["image"]
+        if not post_dict.get("summary"):
+            post_dict["summary"] = cat_default["summary"]
+
+        oid = ObjectId()
+        post_dict["_id"] = oid
+        post_dict["slug"] = f"{slugify(post_dict['title'])}-{str(oid)[-6:]}"
+
+        await db.posts.insert_one(post_dict)
+        await db.users.update_one({"_id": current_user["_id"]}, {"$inc": {"postCount": 1}})
+    except Exception:
+        await _release_daily_slot(user_id, day)
+        raise
+
+    owner = {
+        "name": current_user.get("name", "Unknown User"),
+        "username": current_user.get("username", ""),
+        "photo": current_user.get("photo", DEFAULT_AVATAR_URL),
+        "websiteUrl": current_user.get("websiteUrl"),
+        "accountType": current_user.get("accountType", "individual"),
     }
+    return _format_public_post(post_dict, owner)
 
 
 @router.post("/", response_model=PostWithUser)
 async def create_post(post: PostCreate, current_user: dict = Depends(get_current_user)):
-    # Check if user's post count is less than 50
-    if current_user.get("postCount", 0) >= 50:
-        raise HTTPException(
-            status_code=400,
-            detail="Post limit reached. You can only create up to 50 posts.",
-        )
+    return await _create_post_internal(post, current_user)
 
-    post_dict = post.dict()
-    post_dict = replace_nbsp_in_post(post_dict)
-    post_dict["owner_id"] = str(current_user["_id"])
-    post_dict["likes"] = 0
-    post_dict["whoLiked"] = []
-    post_dict["readTime"] = "1 min read"
-    post_dict["date"] = datetime.utcnow()
 
-    # Check if mainImage and summary are empty and assign default values
-    if not post_dict.get("mainImage"):
-        post_dict["mainImage"] = next((item["image"] for item in categoryDefault if item["name"] == post_dict["category"]), None)
-    if not post_dict.get("summary"):
-        post_dict["summary"] = next((item["summary"] for item in categoryDefault if item["name"] == post_dict["category"]), None)
+@router.post("/agent/publish", response_model=PostWithUser)
+async def agent_publish_post(post: PostCreate, current_user: dict = Depends(get_current_user)):
+    """
+    Endpoint for OpenBot / AI agents authenticated via X-API-Key (or Bearer JWT).
+    Respects the account's daily blog quota (1/day individual, 3/day approved org).
+    """
+    return await _create_post_internal(post, current_user)
 
-    result = await db.posts.insert_one(post_dict)
 
-    # Increment user's post count after successful post creation
-    await db.users.update_one({"_id": current_user["_id"]}, {"$inc": {"postCount": 1}})
-
-    # Fetch the inserted document and format it for response_model
-    created_post = await db.posts.find_one({"_id": result.inserted_id})
-
-    if not created_post:
-        raise HTTPException(status_code=500, detail="Post creation failed")
-
-    # Get user information
-    user_info = await get_user_info(str(current_user["_id"]))
-
-    created_post["id"] = str(created_post.pop("_id"))
-    created_post["owner_name"] = user_info["name"]
-    created_post["owner_photo"] = user_info["photo"]
-    return created_post
+@router.get("/count")
+async def get_posts_count(category: Optional[str] = Query(None)):
+    query: dict = {}
+    if category and category != "All":
+        query["category"] = category
+    count = await db.posts.count_documents(query)
+    return {"count": count, "total": count}
 
 
 @router.get("/", response_model=List[PostWithUser])
-async def get_all_posts(skip: int = Query(0, ge=0), limit: int = Query(10, le=100)):
-    posts = []
-    cursor = db.posts.find().sort("date", -1).skip(skip).limit(limit)
+async def get_all_posts(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=100),
+    category: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    username: Optional[str] = Query(None),
+):
+    query: dict = {}
+    if category and category != "All":
+        query["category"] = category
+    if username:
+        user = await db.users.find_one({"username": normalize_username(username)})
+        if not user:
+            return []
+        query["owner_id"] = str(user["_id"])
+    if search and search.strip():
+        escaped = re.escape(search.strip())
+        query["$or"] = [
+            {"title": {"$regex": escaped, "$options": "i"}},
+            {"summary": {"$regex": escaped, "$options": "i"}},
+            {"category": {"$regex": escaped, "$options": "i"}},
+            {"tags": {"$regex": escaped, "$options": "i"}},
+        ]
 
-    async for post in cursor:
-        # Get user information for this post
-        user_info = await get_user_info(post["owner_id"])
+    raw_posts = await db.posts.find(query).sort("date", -1).skip(skip).limit(limit).to_list(length=limit)
+    user_map = await _batch_user_map([p["owner_id"] for p in raw_posts])
+    default_owner = {"name": "Unknown User", "username": "", "photo": DEFAULT_AVATAR_URL, "websiteUrl": None, "accountType": "individual"}
 
+    return [_format_public_post(p, user_map.get(p["owner_id"], default_owner)) for p in raw_posts]
+
+
+@router.get("/mine", response_model=List[PostWithAnalytics])
+async def get_my_posts(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = str(current_user["_id"])
+    owner = {
+        "name": current_user.get("name", "Unknown User"),
+        "username": current_user.get("username", ""),
+        "photo": current_user.get("photo", DEFAULT_AVATAR_URL),
+        "websiteUrl": current_user.get("websiteUrl"),
+        "accountType": current_user.get("accountType", "individual"),
+    }
+    posts: List[PostWithAnalytics] = []
+    async for post in db.posts.find({"owner_id": user_id}).sort("date", -1).skip(skip).limit(limit):
+        base = _format_public_post(post, owner)
         posts.append(
-            PostWithUser(
-                id=str(post["_id"]),
-                title=post["title"],
-                content=post["content"],
-                date=post["date"],
-                category=post["category"],
-                mainImage=post.get("mainImage"),
-                owner_id=post["owner_id"],
-                owner_name=user_info["name"],
-                owner_photo=user_info["photo"],
-                readTime=post["readTime"],
-                summary=post["summary"],
-                likes=post.get("likes", 0),
-                whoLiked=post.get("whoLiked", []),
+            PostWithAnalytics(
+                **base.model_dump(),
+                views=int(post.get("views", 0)),
+                clicks=int(post.get("clicks", 0)),
+                redirects=int(post.get("redirects", 0)),
             )
         )
     return posts
 
 
-# 🔐 Get My Posts
-@router.get("/mine", response_model=List[PostWithUser])
-async def get_my_posts(
-    skip: int = Query(0, ge=0),
-    limit: int = Query(10, le=100),
-    current_user: dict = Depends(get_current_user),
-):
-    posts = []
-    try:
-        async for post in (
-            db.posts.find({"owner_id": str(current_user["_id"])})
-            .sort("date", -1)
-            .skip(skip)
-            .limit(limit)
-        ):
-            posts.append(
-                PostWithUser(
-                    id=str(post["_id"]),
-                    title=post["title"],
-                    content=post["content"],
-                    date=post["date"],
-                    category=post["category"],
-                    mainImage=post.get("mainImage"),
-                    owner_id=post["owner_id"],
-                    owner_name=current_user["name"],
-                    owner_photo=current_user.get(
-                        "photo",
-                        "https://res.cloudinary.com/dlovcfdar/image/upload/w_100/v1752399063/p3img_r9qqsr.jpg",
-                    ),
-                    readTime=post["readTime"],
-                    summary=post["summary"],
-                    likes=post.get("likes", 0),
-                    whoLiked=post.get("whoLiked", []),
-                )
-            )
-        return posts
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+async def _find_post_by_id_or_slug(post_id: str) -> dict:
+    post = None
+    if ObjectId.is_valid(post_id):
+        post = await db.posts.find_one({"_id": ObjectId(post_id)})
+    if not post:
+        post = await db.posts.find_one({"slug": post_id})
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return post
 
 
 @router.get("/{post_id}", response_model=PostWithUser)
-async def get_one_posts(post_id: str):
-    try:
-        post = await db.posts.find_one({"_id": ObjectId(post_id)})
-
-        if post:
-            # Get user information for this post
-            user_info = await get_user_info(post["owner_id"])
-
-            post["id"] = str(post["_id"])
-            del post["_id"]
-            post["owner_name"] = user_info["name"]
-            post["owner_photo"] = user_info["photo"]
-            return post
-        else:
-            raise HTTPException(status_code=404, detail="Post not found")
-    except Exception as e:
-        if "invalid ObjectId" in str(e):
-            raise HTTPException(status_code=400, detail="Invalid post ID format")
-        raise HTTPException(status_code=500, detail="Internal server error")
+async def get_one_post(post_id: str):
+    post = await _find_post_by_id_or_slug(post_id)
+    user_map = await _batch_user_map([post["owner_id"]])
+    default_owner = {"name": "Unknown User", "username": "", "photo": DEFAULT_AVATAR_URL, "websiteUrl": None, "accountType": "individual"}
+    return _format_public_post(post, user_map.get(post["owner_id"], default_owner))
 
 
-# 🔐 Update Post
-@router.put("/{post_id}", response_model=str)
+@router.post("/{post_id}/track")
+async def track_post_event(post_id: str, payload: PostTrackIn):
+    """Increment private owner-only analytics counter for a post."""
+    post = await _find_post_by_id_or_slug(post_id)
+    field_map = {"view": "views", "click": "clicks", "redirect": "redirects"}
+    field = field_map[payload.event]
+    await db.posts.update_one({"_id": post["_id"]}, {"$inc": {field: 1}})
+    return {"ok": True}
+
+
+@router.put("/{post_id}", response_model=PostWithUser)
 async def update_post(
     post_id: str,
     updated_post: PostCreate,
     current_user: dict = Depends(get_current_user),
 ):
-    try:
-        post = await db.posts.find_one({"_id": ObjectId(post_id)})
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(status_code=400, detail="Invalid post ID format")
 
-        if not post:
-            raise HTTPException(status_code=404, detail="Post not found")
-        if post["owner_id"] != str(current_user["_id"]):
-            raise HTTPException(
-                status_code=403, detail="You are not the owner of this post"
-            )
+    post = await db.posts.find_one({"_id": ObjectId(post_id)})
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if post["owner_id"] != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="You are not the owner of this post")
 
-        update_data = replace_nbsp_in_post(updated_post.dict())
-        await db.posts.update_one({"_id": ObjectId(post_id)}, {"$set": update_data})
-        return "updated"
-    except Exception as e:
-        if "invalid ObjectId" in str(e):
-            raise HTTPException(status_code=400, detail="Invalid post ID format")
-        raise HTTPException(status_code=500, detail="Internal server error")
+    update_data = replace_nbsp_in_post(updated_post.model_dump())
+    update_data["readTime"] = calculate_read_time(update_data.get("content", ""))
+    update_data["externalUrl"] = sanitize_url(update_data.get("externalUrl"))
+    update_data["canonicalUrl"] = sanitize_url(update_data.get("canonicalUrl"))
+    update_data["mainImage"] = sanitize_url(update_data.get("mainImage")) or post.get("mainImage")
+    update_data["tags"] = [t.strip().lower()[:30] for t in (update_data.get("tags") or []) if t.strip()][:8]
+
+    await db.posts.update_one({"_id": ObjectId(post_id)}, {"$set": update_data})
+    saved = await db.posts.find_one({"_id": ObjectId(post_id)})
+    owner = {
+        "name": current_user.get("name", "Unknown User"),
+        "username": current_user.get("username", ""),
+        "photo": current_user.get("photo", DEFAULT_AVATAR_URL),
+        "websiteUrl": current_user.get("websiteUrl"),
+        "accountType": current_user.get("accountType", "individual"),
+    }
+    return _format_public_post(saved, owner)
 
 
 @router.delete("/{post_id}")
 async def delete_post(post_id: str, current_user: dict = Depends(get_current_user)):
-    try:
-        post = await db.posts.find_one({"_id": ObjectId(post_id)})
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(status_code=400, detail="Invalid post ID format")
 
-        if not post:
-            raise HTTPException(status_code=404, detail="Post not found")
-        if post["owner_id"] != str(current_user["_id"]):
-            raise HTTPException(status_code=403, detail="You can't delete this post")
+    post = await db.posts.find_one({"_id": ObjectId(post_id)})
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    if post["owner_id"] != str(current_user["_id"]):
+        raise HTTPException(status_code=403, detail="You can't delete this post")
 
-        await db.posts.delete_one({"_id": ObjectId(post_id)})
-
-        # Decrement user's post count after successful post deletion
-        await db.users.update_one(
-            {"_id": current_user["_id"]}, {"$inc": {"postCount": -1}}
-        )
-
-        return {"message": "Post deleted successfully"}
-    except Exception as e:
-        if "invalid ObjectId" in str(e):
-            raise HTTPException(status_code=400, detail="Invalid post ID format")
-        raise HTTPException(status_code=500, detail="Internal server error")
+    await db.posts.delete_one({"_id": ObjectId(post_id)})
+    await db.users.update_one(
+        {"_id": current_user["_id"], "postCount": {"$gt": 0}},
+        {"$inc": {"postCount": -1}},
+    )
+    return {"message": "Post deleted successfully"}
 
 
 @router.post("/{post_id}/like")
 async def like_post(post_id: str, current_user: dict = Depends(get_current_user)):
-    """
-    Like or unlike a post. If the user has already liked the post, it will unlike it.
-    If the user hasn't liked the post, it will like it.
-    """
-    try:
-        post = await db.posts.find_one({"_id": ObjectId(post_id)})
+    """Atomic like/unlike toggle — safe under concurrent requests."""
+    if not ObjectId.is_valid(post_id):
+        raise HTTPException(status_code=400, detail="Invalid post ID format")
 
-        if not post:
-            raise HTTPException(status_code=404, detail="Post not found")
+    oid = ObjectId(post_id)
+    user_id = str(current_user["_id"])
 
-        user_id = str(current_user["_id"])
-        who_liked = post.get("whoLiked", [])
-        current_likes = post.get("likes", 0)
-
-        if user_id in who_liked:
-            # Unlike the post
-            who_liked.remove(user_id)
-            current_likes -= 1
-            message = "Post unliked successfully"
-        else:
-            # Like the post
-            who_liked.append(user_id)
-            current_likes += 1
-            message = "Post liked successfully"
-
-        # Update the post with new like count and whoLiked list
-        await db.posts.update_one(
-            {"_id": ObjectId(post_id)},
-            {"$set": {"likes": current_likes, "whoLiked": who_liked}}
-        )
-
+    # Try atomic LIKE first (only succeeds if user_id is not already in whoLiked)
+    updated = await db.posts.find_one_and_update(
+        {"_id": oid, "whoLiked": {"$ne": user_id}},
+        {"$addToSet": {"whoLiked": user_id}, "$inc": {"likes": 1}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated:
         return {
-            "message": message,
-            "likes": current_likes,
-            "whoLiked": who_liked,
-            "userLiked": user_id in who_liked
+            "message": "Post liked successfully",
+            "likes": int(updated.get("likes", 0)),
+            "whoLiked": updated.get("whoLiked", []),
+            "userLiked": True,
         }
 
-    except Exception as e:
-        if "invalid ObjectId" in str(e):
-            raise HTTPException(status_code=400, detail="Invalid post ID format")
-        raise HTTPException(status_code=500, detail="Internal server error")
+    # Otherwise try atomic UNLIKE
+    updated = await db.posts.find_one_and_update(
+        {"_id": oid, "whoLiked": user_id},
+        {"$pull": {"whoLiked": user_id}, "$inc": {"likes": -1}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated:
+        return {
+            "message": "Post unliked successfully",
+            "likes": max(0, int(updated.get("likes", 0))),
+            "whoLiked": updated.get("whoLiked", []),
+            "userLiked": False,
+        }
+
+    raise HTTPException(status_code=404, detail="Post not found")
