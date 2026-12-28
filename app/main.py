@@ -85,10 +85,6 @@ async def sitemap_xml():
         f"{SITE_URL}/blogs",
     ]
 
-    # Public UI ecosystem links + non-UI SEO-only links
-    urls.extend(item["url"] for item in ECOSYSTEM_UI_LINKS)
-    urls.extend(ECOSYSTEM_SEO_ONLY_LINKS)
-
     try:
         async for user in db.users.find({"username": {"$exists": True, "$ne": ""}}, {"username": 1}):
             urls.append(f"{SITE_URL}/u/{user['username']}")
