@@ -5,16 +5,18 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from app.database import db, ensure_indexes
-from app.routes import posts, users
+from app.routes import books, plans, posts, subscribers, users
 from app.utils import ECOSYSTEM_SEO_ONLY_LINKS, ECOSYSTEM_UI_LINKS
 
 load_dotenv()
 
-SITE_URL = os.getenv("SITE_URL", "https://soulscript.shivam-gupta.in").rstrip("/")
+SITE_URL = os.getenv("SITE_URL", "https://paidpen.shivam-gupta.in").rstrip("/")
 DEFAULT_ORIGINS = [
     "http://localhost:4200",
-    "https://soulscript.shivam-gupta.in",
-    "https://soulscript-blog.com",
+    "http://localhost:4201",
+    "https://paidpen.shivam-gupta.in",
+    "https://paidpen-admin.shivam-gupta.in",
+    "https://admin.paidpen.shivam-gupta.in",
     "https://opnixlabs.com",
     "https://opnixlabs.in",
     "https://noappmusic.online",
@@ -37,7 +39,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-api = FastAPI(title="SoulScript Blog API v2.0", version="2.0.0", lifespan=lifespan)
+api = FastAPI(title="PaidPen Blog API v2.0", version="2.0.0", lifespan=lifespan)
 
 api.add_middleware(
     CORSMiddleware,
@@ -49,6 +51,9 @@ api.add_middleware(
 
 api.include_router(users.router)
 api.include_router(posts.router)
+api.include_router(books.router)
+api.include_router(subscribers.router)
+api.include_router(plans.router)
 
 
 @api.get("/")
@@ -72,6 +77,13 @@ async def ecosystem():
 async def robots_txt():
     content = f"""User-agent: *
 Allow: /
+Disallow: /dashboard
+Disallow: /my-blogs
+Disallow: /my-books
+Disallow: /admin
+Disallow: /create
+Disallow: /change-photo
+Sitemap: https://paidpen-api.shivam-gupta.in/sitemap.xml
 Sitemap: {SITE_URL}/sitemap.xml
 """
     return Response(content=content, media_type="text/plain")
@@ -83,6 +95,10 @@ async def sitemap_xml():
     urls = [
         f"{SITE_URL}/",
         f"{SITE_URL}/blogs",
+        f"{SITE_URL}/books",
+        f"{SITE_URL}/terms",
+        f"{SITE_URL}/privacy",
+        f"{SITE_URL}/refund",
     ]
 
     try:
@@ -91,6 +107,9 @@ async def sitemap_xml():
         async for post in db.posts.find({}, {"_id": 1, "slug": 1}).sort("date", -1).limit(500):
             identifier = post.get("slug") or str(post["_id"])
             urls.append(f"{SITE_URL}/blog/{identifier}")
+        async for book in db.books.find({}, {"_id": 1, "slug": 1}).sort("createdAt", -1).limit(300):
+            identifier = book.get("slug") or str(book["_id"])
+            urls.append(f"{SITE_URL}/books/{identifier}")
     except Exception:
         pass
 

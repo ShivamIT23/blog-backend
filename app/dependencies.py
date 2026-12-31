@@ -47,6 +47,19 @@ async def get_current_user(
     return user
 
 
+async def get_optional_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> Optional[dict]:
+    """Return the authenticated user if a valid token/key is sent, else None."""
+    if not credentials and not x_api_key:
+        return None
+    try:
+        return await get_current_user(credentials=credentials, x_api_key=x_api_key)
+    except HTTPException:
+        return None
+
+
 async def get_admin_user(current_user: dict = Depends(get_current_user)):
     admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
     is_admin = bool(current_user.get("isAdmin", False)) or (

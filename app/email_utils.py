@@ -19,7 +19,7 @@ async def send_email(subject: str, html_body: str, to_email: str | None = None) 
 
     resend_key = os.getenv("RESEND_API_KEY", "").strip()
     if resend_key:
-        sender = os.getenv("RESEND_FROM", "SoulScript <onboarding@resend.dev>").strip()
+        sender = os.getenv("RESEND_FROM", "PaidPen <onboarding@resend.dev>").strip()
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.post(
@@ -77,7 +77,7 @@ async def notify_admin_company_application(
     website_url: str | None,
     note: str | None,
 ) -> dict:
-    subject = f"[SoulScript v2.0] Organization 3/day blog application: {company_name or username}"
+    subject = f"[PaidPen v2.0] Organization 3/day blog application: {company_name or username}"
     html_body = f"""
     <h2>New Organization Quota Application (3 blogs/day)</h2>
     <p><strong>Company / Org:</strong> {company_name or 'N/A'}</p>
@@ -85,6 +85,6 @@ async def notify_admin_company_application(
     <p><strong>Email:</strong> {email}</p>
     <p><strong>Website:</strong> {website_url or 'N/A'}</p>
     <p><strong>Note:</strong> {note or 'No additional note provided.'}</p>
-    <p>Review and approve or reject this request in the SoulScript Admin dashboard.</p>
+    <p>Review and approve or reject this request in the PaidPen Admin dashboard.</p>
     """
     return await send_email(subject, html_body)

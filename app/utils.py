@@ -25,6 +25,16 @@ ECOSYSTEM_SEO_ONLY_LINKS = [
 ]
 
 USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,29}$")
+SUBDOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])?$")
+DOMAIN_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$"
+)
+RESERVED_SUBDOMAINS = {
+    "www", "api", "admin", "app", "mail", "smtp", "ftp", "blog",
+    "blogs", "docs", "help", "support", "status", "static", "cdn",
+    "assets", "auth", "login", "register", "dashboard", "PaidPen",
+    "ns1", "ns2", "billing", "pay", "ads", "adsense",
+}
 TAG_RE = re.compile(r"<[^>]+>")
 NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -78,6 +88,28 @@ def normalize_username(raw: str) -> str:
 
 def is_valid_username(username: str) -> bool:
     return bool(USERNAME_RE.match(username))
+
+
+def normalize_subdomain(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    cleaned = re.sub(r"^https?://", "", cleaned)
+    if cleaned.endswith(".paidpen.shivam-gupta.in"):
+        cleaned = cleaned[: -len(".paidpen.shivam-gupta.in")]
+    return cleaned.strip(".")
+
+
+def is_valid_subdomain(subdomain: str) -> bool:
+    return bool(SUBDOMAIN_RE.match(subdomain)) and subdomain not in RESERVED_SUBDOMAINS
+
+
+def normalize_custom_domain(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    cleaned = re.sub(r"^https?://", "", cleaned)
+    return cleaned.split("/")[0].strip(".")
+
+
+def is_valid_custom_domain(domain: str) -> bool:
+    return bool(DOMAIN_RE.match(domain))
 
 
 def slugify(text: str) -> str:
